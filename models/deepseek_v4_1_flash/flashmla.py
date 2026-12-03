@@ -20,10 +20,7 @@ from config import (
     CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from o_proj import (
-    PREFILL_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
-)
+from o_proj import mx_o_hc_post
 from quant import MX_GROUP
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
@@ -155,15 +152,9 @@ def prefill_attention_output(
     wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
     residual: pl.Tensor, post: pl.Tensor, mix: pl.Tensor, output: pl.Tensor, active: pl.Scalar[pl.INT32],
 ):
-    padded = (active + 31) // 32 * 32
     payload, scales = allocate_attention_output(active)
     attend_prefill_mxfp8(q, indices, kv, sink, cos, sin, payload, scales, active)
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        payload, scales, wa, sa, active, active, padded,
-        PREFILL_O_M_TILE, O_A_N_TILE, O_A_K_TILE, PREFILL_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    return o_proj_b_mxfp8_hc_post(oa_payload, oa_scales, wb, sb, residual, post, mix, output,
-                                  PREFILL_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS)
+    return mx_o_hc_post(payload, scales, wa, sa, wb, sb, residual, post, mix, output, active, prefill=True)
 
 
 @pl.jit(auto_scope=False)

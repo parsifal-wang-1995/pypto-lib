@@ -22,10 +22,7 @@ from qkv_proj_rope import (
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import allocate_attention_output, attend_mxfp8
-from o_proj import (
-    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
-)
+from o_proj import mx_o_hc_post
 from hc import hc_head_norm, hc_project, hc_sinkhorn
 
 
@@ -59,10 +56,10 @@ def decode_swa(
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -87,20 +84,14 @@ def decode_swa(
         window_slots, window_cache, num_tokens, qkv_rows, q,
     )
 
-    output_rows = pl.tensor.dim(attention_hidden, 0)
-    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     attn_payload, attn_scales = allocate_attention_output(num_tokens)
     attend_mxfp8(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
     )
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, attention_hidden,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+    mx_o_hc_post(
+        attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        x_hc, post_mix, residual_mix, attention_hidden, num_tokens, prefill=False,
     )
     return attention_hidden, attention_pre_mix
 
@@ -116,10 +107,10 @@ def l2_decode_swa(
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -150,10 +141,10 @@ def l3_decode_swa(
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -167,14 +158,13 @@ def l3_decode_swa(
     rope_cos.bind_dynamic(0, T_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
     # MX_B_NN weight-scale views.
-    wo_b_scale_r: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN] = wo_b_scale
     l2_decode_swa(
         x_hc, incoming_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
         attn_norm_weight,
         wqkv,
         kv_norm_weight, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale_r,
+        wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin,
         window_slots, window_indices,
         window_cache,
@@ -192,7 +182,7 @@ def build_swa_specs(args):
     from quant import generate_quantized_cache, quantize_mxfp8_cache
     import math
     from quant import pack_fp8_nz, pack_mx_b_scale
-    from quant import quantize_mxfp8_upward_reference, quantize_grouped_mxfp8_weight
+    from quant import quantize_mxfp8_upward_reference, quantize_o_projection_weight
 
     if args.requests < 1 or args.tokens < 1:
         raise ValueError("requests and tokens must be positive")
@@ -223,10 +213,10 @@ def build_swa_specs(args):
         ("wkv_scale", [D // 32, HEAD_DIM], mx),
         ("kv_norm_weight", [HEAD_DIM], bf),
         ("attn_sink", [LOCAL_H], torch.float32),
-        ("wo_a", [LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], fp),
-        ("wo_a_scale", [LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], mx),
-        ("wo_b", [LOCAL_O_WIDTH, D], fp),
-        ("wo_b_scale", [LOCAL_O_WIDTH // 32, D], mx),
+        ("wo_a", [LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], fp),
+        ("wo_a_scale", [LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], torch.int16),
+        ("wo_b", [D, LOCAL_O_WIDTH], fp),
+        ("wo_b_scale", [LOCAL_O_WIDTH // 64, D], torch.int16),
         ("rope_cos", [args.tokens, ROPE_DIM // 2], torch.float32),
         ("rope_sin", [args.tokens, ROPE_DIM // 2], torch.float32),
         ("window_slots", [args.tokens], torch.int64),
@@ -247,17 +237,17 @@ def build_swa_specs(args):
         qa, qas = weight(D, Q_LORA)
         qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
         kv, kvs = weight(D, HEAD_DIM)
-        ob, obs = weight(LOCAL_O_WIDTH, D)
+        ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
         values = dict(
             wq_a=pack_fp8_nz(qa), wq_a_scale=qas,
             q_norm_weight=(rand(Q_LORA) * 0.1 + 1).to(torch.bfloat16),
             wq_b=pack_fp8_nz(qb), wq_b_scale=qbs,
             wkv=pack_fp8_nz(kv), wkv_scale=kvs,
             kv_norm_weight=(rand(HEAD_DIM) * 0.1 + 1).to(torch.bfloat16), attn_sink=rand(LOCAL_H) * 2,
-            wo_b=pack_fp8_nz(ob), wo_b_scale=obs,
+            wo_b=ob, wo_b_scale=obs,
         )
         wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-        values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(wo_a)
+        values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(wo_a)
         cache_gen = torch.Generator().manual_seed(args.seed + 1000)
         if packed:
             input_lengths = torch.tensor(lengths, dtype=torch.int64)

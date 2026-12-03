@@ -24,10 +24,7 @@ from hc import hc_head_norm, hc_project, hc_sinkhorn
 from qkv_proj_rope import NATIVE_QKV_ROW_TILE, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj
 from qkv_proj_rope import KV_BALANCED_M_TILE, PROJ_M_TILE, kv_proj, window_publish
 from flashmla import allocate_attention_output, attend_mxfp8
-from o_proj import (
-    DECODE_O_M_TILE, O_A_K_TILE, O_A_N_TILE, O_B_K_TILE, O_B_N_TILE, O_PROJ_MAX_WORKERS,
-    o_proj_a_mxfp8, o_proj_b_mxfp8_hc_post,
-)
+from o_proj import mx_o_hc_post
 from qkv_proj_rope import golden_rope_interleave
 from quant import quantize_mxfp8_cache
 from rmsnorm import golden_rms_norm
@@ -122,10 +119,10 @@ def dspark_attn(
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[MOE_TOKENS], pl.INT64],
@@ -145,8 +142,6 @@ def dspark_attn(
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
 
-    output_rows = pl.tensor.dim(attention_hidden, 0)
-    padded_rows = (output_rows + DECODE_O_M_TILE - 1) // DECODE_O_M_TILE * DECODE_O_M_TILE
     qkv_rows = (MOE_TOKENS + NATIVE_QKV_ROW_TILE - 1) // NATIVE_QKV_ROW_TILE * NATIVE_QKV_ROW_TILE
     q = pl.create_tensor([qkv_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
@@ -159,13 +154,9 @@ def dspark_attn(
         attn_sink, rope_cos, rope_sin, attn_payload, attn_scales, num_tokens, 0,
     )
 
-    oa_payload, oa_scales = o_proj_a_mxfp8(
-        attn_payload, attn_scales, wo_a, wo_a_scale, output_rows, num_tokens, padded_rows,
-        DECODE_O_M_TILE, O_A_N_TILE, O_A_K_TILE, DECODE_O_M_TILE, O_PROJ_MAX_WORKERS,
-    )
-    o_proj_b_mxfp8_hc_post(
-        oa_payload, oa_scales, wo_b, wo_b_scale, x_hc, post_mix, residual_mix, attention_hidden,
-        DECODE_O_M_TILE, O_B_N_TILE, O_B_K_TILE, O_PROJ_MAX_WORKERS,
+    mx_o_hc_post(
+        attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        x_hc, post_mix, residual_mix, attention_hidden, num_tokens, prefill=False,
     )
     return attention_hidden, attention_pre_mix, window_cache
 
@@ -181,10 +172,10 @@ def l2_dspark_attn(
     wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
     kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 32, D], pl.FP8E8M0, pl.MX_B_NN],
+    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
+    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
+    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
+    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     rope_cos: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
     rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
     window_slots: pl.Tensor[[MOE_TOKENS], pl.INT64],
@@ -308,7 +299,7 @@ def build_attention_specs(seed: int = 43):
     from hc import make_hc_inputs
     import math
     from quant import pack_fp8_nz, pack_mx_b_scale
-    from quant import quantize_mxfp8_upward_reference, quantize_grouped_mxfp8_weight
+    from quant import quantize_mxfp8_upward_reference, quantize_o_projection_weight
     from quant import quantize_mxfp8_cache
 
     gen = torch.Generator().manual_seed(seed)
@@ -324,11 +315,10 @@ def build_attention_specs(seed: int = 43):
     qa, qas = weight(D, Q_LORA)
     qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
     kv, kvs = weight(D, HEAD_DIM)
-    ob, obs = weight(LOCAL_O_WIDTH, D)
+    ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
     qa = pack_fp8_nz(qa)
     qb = pack_fp8_nz(qb)
     kv = pack_fp8_nz(kv)
-    ob = pack_fp8_nz(ob)
     cache, cache_scale = quantize_mxfp8_cache(rand(DSPARK_QUERY_WIDTH + 1, 128, 1, HEAD_DIM).to(torch.bfloat16))
     hc_inputs = make_hc_inputs(MOE_TOKENS, seed, "random")
     hc_inputs["x_hc"][DSPARK_QUERY_WIDTH:] = 0
@@ -342,7 +332,7 @@ def build_attention_specs(seed: int = 43):
         attn_sink=rand(LOCAL_H) * 2,
     )
     wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-    values["wo_a"], values["wo_a_scale"] = quantize_grouped_mxfp8_weight(wo_a)
+    values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(wo_a)
     values.update(wo_b=ob, wo_b_scale=obs)
     positions = torch.arange(2, 2 + DSPARK_QUERY_WIDTH)
     frequencies = 10000.0 ** (-torch.arange(0, ROPE_DIM, 2).float() / ROPE_DIM)

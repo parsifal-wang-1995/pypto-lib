@@ -709,14 +709,19 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
 @pl.jit.inline(auto_scope=False)
 def _hc_post_block(
     sublayer: pl.Tensor,
-    residual_rows: pl.Tensor,
+    residual_3d: pl.Tensor,
     post_mix: pl.Tensor,
-    residual_mix_flat: pl.Tensor,
-    output_rows: pl.Tensor,
+    residual_mix: pl.Tensor,
+    output_3d: pl.Tensor,
     block: pl.Scalar[pl.INDEX],
     stream_tile: pl.constexpr,
 ):
     """Mix a hidden-width tile using register accumulators."""
+    t_dim = pl.tensor.dim(sublayer, 0)
+    post_rows = pl.tensor.view(post_mix, [t_dim, HC_MULT])
+    residual_rows = pl.tensor.view(residual_3d, [t_dim * HC_MULT, D])
+    residual_mix_flat = pl.tensor.view(residual_mix, [t_dim, HC_MULT * HC_MULT])
+    output_rows = pl.tensor.view(output_3d, [t_dim * HC_MULT, D])
     pair_block = block // (D // D_TILE)
     t = pair_block // (HC_MULT // stream_tile)
     out_base = (pair_block % (HC_MULT // stream_tile)) * stream_tile
@@ -724,7 +729,7 @@ def _hc_post_block(
     row = t * HC_MULT
     x_tile = pl.tile.load(sublayer, [t, d0], [1, D_TILE], target_memory=pl.Mem.Vec)
     x_tile = pl.tile.reshape(x_tile, [D_TILE])
-    post = pl.tile.load(post_mix, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
+    post = pl.tile.load(post_rows, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
     post = pl.tile.reshape(post, [8])
     mix = pl.tile.load(residual_mix_flat, [t, 0], [1, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
     mix = pl.tile.reshape(mix, [HC_MULT * HC_MULT])
@@ -760,7 +765,7 @@ def _hc_post_block(
 
 
 @pl.jit.inline
-def hc_post(
+def hc_post_with_completion(
     sublayer: pl.Tensor,
     residual: pl.Tensor,
     post_mix: pl.Tensor,
@@ -771,28 +776,37 @@ def hc_post(
 ):
     """Mix all four residual streams with optional producer dependencies."""
     t_dim = pl.tensor.dim(sublayer, 0)
-    sublayer_rows = pl.reshape(sublayer, [t_dim, D])
-    post_rows = pl.reshape(post_mix, [t_dim, HC_MULT])
-    residual_rows = pl.reshape(residual, [t_dim * HC_MULT, D])
-    residual_mix_flat = pl.reshape(residual_mix, [t_dim, HC_MULT * HC_MULT])
-    output_rows = pl.reshape(output, [t_dim * HC_MULT, D])
     total_work = t_dim * (D // D_TILE)
     full_work = total_work // POST_WORKER_TILE * POST_WORKER_TILE
     tail_work = (total_work - full_work) * HC_MULT
     workers = pl.min(total_work * HC_MULT, POST_WORKER_TILE)
-    with pl.spmd(workers, name_hint="hc_post", deps=[deps[i] for i in range(dep_count)]):
+    with pl.spmd(workers, name_hint="hc_post", deps=[deps[i] for i in range(dep_count)]) as ready:
         worker = pl.tile.get_block_idx()
         if dep_count == 0:
             for block in pl.pipeline(worker, full_work, POST_WORKER_TILE, stage=2):
-                _hc_post_block(sublayer_rows, residual_rows, post_rows, residual_mix_flat, output_rows, block, HC_MULT)
+                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, HC_MULT)
         else:
             for block in pl.pipeline(worker, full_work, POST_WORKER_TILE, stage=1):
-                _hc_post_block(sublayer_rows, residual_rows, post_rows, residual_mix_flat, output_rows, block, HC_MULT)
+                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, HC_MULT)
         for tail in pl.range(worker, tail_work, POST_WORKER_TILE):
             tail_chunk = full_work + tail // HC_MULT
             tail_stream = (tail_chunk // (D // D_TILE)) * HC_MULT + tail % HC_MULT
             tail_block = tail_stream * (D // D_TILE) + tail_chunk % (D // D_TILE)
-            _hc_post_block(sublayer_rows, residual_rows, post_rows, residual_mix_flat, output_rows, tail_block, 1)
+            _hc_post_block(sublayer, residual, post_mix, residual_mix, output, tail_block, 1)
+    return output, ready
+
+
+@pl.jit.inline(auto_scope=False)
+def hc_post(
+    sublayer: pl.Tensor,
+    residual: pl.Tensor,
+    post_mix: pl.Tensor,
+    residual_mix: pl.Tensor,
+    output: pl.Tensor,
+    deps: pl.Array[2, pl.TASK_ID],
+    dep_count: pl.constexpr,
+):
+    output, ready = hc_post_with_completion(sublayer, residual, post_mix, residual_mix, output, deps, dep_count)
     return output
 
 

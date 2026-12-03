@@ -12,7 +12,7 @@ operators.
 | Field | Current priority |
 | --- | --- |
 | Performance target | 72-token decode and 1,024-token standalone prefill attention (DP1/CP1), using full attention weights. Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
-| Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
+| Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared output projection and HC-post implementation remain required. |
 | Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
 
 ## Model configuration
@@ -145,8 +145,14 @@ HC-post retains its completed residual state in FP32 for the next HC-pre.
 HC collapse rounds its FP32 sum to BF16 before RMSNorm and quantized
 projections. HC coefficients and residual mixing remain FP32.
 
-The output projection uses the fused O-B + HC-post implementation in
-[`o_proj.py`](../../../models/deepseek_v4_1_flash/o_proj.py).
+The shared [output projection](../../../models/deepseek_v4_1_flash/o_proj.py)
+consumes the attention payload and paired scales directly. Store O-A and O-B
+weights as contiguous E4M3 `[8, 1024, 4096]` and `[5120, 8192]` tensors, respectively.
+Their scales are contiguous INT16 pairs in `[8, 64, 1024]` and `[128, 5120]` order,
+with the lower K group in the low byte. Decode fuses grouped O-A, upward MX32
+requantization and O-B on a full 32-cluster allocation. Prefill and smaller
+allocations run O-A with requantization followed by O-B. HC-post consumes
+the BF16 projection and returns the FP32 residual state.
 Attention entries own chunk scheduling and dependencies around that shared
 implementation. MoE dispatches local token rows to EP expert owners and combines
 the results back into the local HC state.
