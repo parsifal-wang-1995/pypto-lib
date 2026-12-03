@@ -246,7 +246,6 @@ def golden_context_kv_cache(
 
 def golden_dspark_attn(tensors):
     """Compose QKV, shared-history attention, output projection and HC references."""
-    import torch
     from hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
     from o_proj import golden_o_proj
     from qkv_proj_rope import golden_qkv_proj_rope
@@ -264,7 +263,6 @@ def golden_dspark_attn(tensors):
     inputs = dict(tensors, x=normalized, window_cache=payload, window_cache_scale=factors)
     for name in ("x", "rope_cos", "rope_sin", "window_slots", "window_indices"):
         inputs[name] = inputs[name][:active]
-    projection = torch.zeros((MOE_TOKENS, D), dtype=torch.bfloat16)
     packed_cache = tensors["window_cache"]
     if active:
         query, window_kv, _ = golden_qkv_proj_rope(
@@ -286,13 +284,14 @@ def golden_dspark_attn(tensors):
             attention_output, inputs["rope_cos"], inputs["rope_sin"], inputs["wo_a"], inputs["wo_b"], inputs["wo_b_scale"],
             wo_a_scale=inputs["wo_a_scale"], sequential_projection=True,
         )
-        projection[:active].copy_(projected)
-    tensors["attention_hidden"].copy_(golden_hc_post(projection, tensors["x_hc"], post, residual))
+        tensors["attention_hidden"][:active].copy_(golden_hc_post(
+            projected, tensors["x_hc"][:active], post[:active], residual[:active],
+        ))
     tensors["window_cache"].copy_(packed_cache)
 
 
 def build_attention_specs(seed: int = 43):
-    """Build five shared-history queries, HC inputs and runtime specifications."""
+    """Build shared-history queries, HC inputs and runtime specifications."""
     import torch
     from golden import ScalarSpec, TensorSpec
     import inspect
@@ -319,7 +318,7 @@ def build_attention_specs(seed: int = 43):
     qa = pack_fp8_nz(qa)
     qb = pack_fp8_nz(qb)
     kv = pack_fp8_nz(kv)
-    cache, cache_scale = quantize_mxfp8_cache(rand(DSPARK_QUERY_WIDTH + 1, 128, 1, HEAD_DIM).to(torch.bfloat16))
+    cache, cache_scale = quantize_mxfp8_cache(rand(6, 128, 1, HEAD_DIM).to(torch.bfloat16))
     hc_inputs = make_hc_inputs(MOE_TOKENS, seed, "random")
     hc_inputs["x_hc"][DSPARK_QUERY_WIDTH:] = 0
     values = dict(
@@ -350,9 +349,10 @@ def build_attention_specs(seed: int = 43):
     indices[1, boundary_columns] = boundary_slots
     indices[2, boundary_columns] = boundary_slots.flip(0)
     indices[2, 95] = indices[2, 96]
-    # Only lane one contributes; the last query remains fully masked.
-    indices[3, 96:128] = torch.arange(512, 544, dtype=torch.int32)
-    indices[3, 191] = 767
+    # Keep the lane-one-only case when the draft has a fourth query.
+    if DSPARK_QUERY_WIDTH > 3:
+        indices[3, 96:128] = torch.arange(512, 544, dtype=torch.int32)
+        indices[3, 191] = 767
     values["window_indices"] = indices
     for name in ("rope_cos", "rope_sin", "window_slots", "window_indices"):
         current = values[name]

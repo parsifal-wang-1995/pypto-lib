@@ -714,19 +714,16 @@ def _hc_post_block(
     residual_mix: pl.Tensor,
     output_3d: pl.Tensor,
     block: pl.Scalar[pl.INDEX],
-    stream_tile: pl.constexpr,
     residual_cache: pl.constexpr,
     output_cache: pl.constexpr,
 ):
     """Mix a hidden-width tile using register accumulators."""
-    t_dim = pl.tensor.dim(sublayer, 0)
+    t_dim = pl.tensor.dim(residual_3d, 0)
     post_rows = pl.tensor.view(post_mix, [t_dim, HC_MULT])
     residual_rows = pl.tensor.view(residual_3d, [t_dim * HC_MULT, D])
     residual_mix_flat = pl.tensor.view(residual_mix, [t_dim, HC_MULT * HC_MULT])
     output_rows = pl.tensor.view(output_3d, [t_dim * HC_MULT, D])
-    pair_block = block // (D // D_TILE)
-    t = pair_block // (HC_MULT // stream_tile)
-    out_base = (pair_block % (HC_MULT // stream_tile)) * stream_tile
+    t = block // (D // D_TILE)
     d0 = (block % (D // D_TILE)) * D_TILE
     row = t * HC_MULT
     x_tile = pl.tile.load(sublayer, [t, d0], [1, D_TILE], target_memory=pl.Mem.Vec)
@@ -737,7 +734,7 @@ def _hc_post_block(
     mix = pl.tile.reshape(mix, [HC_MULT * HC_MULT])
     residual = pl.tile.load(residual_rows, [row, d0], [HC_MULT, D_TILE], target_memory=pl.Mem.Vec, cache=residual_cache)
     residual = pl.tile.reshape(residual, [HC_MULT * D_TILE])
-    output = pl.tile.create([stream_tile * D_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    output = pl.tile.create([HC_MULT * D_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     # Register loads read input tiles and stores write a separate output tile.
     with pl.reg_scope(auto_sync=False):
         mask = pl.reg.full_mask(lanes=64)
@@ -748,8 +745,7 @@ def _hc_post_block(
             r1 = pl.reg.load(residual, D_TILE + offset, lanes=64)
             r2 = pl.reg.load(residual, 2 * D_TILE + offset, lanes=64)
             r3 = pl.reg.load(residual, 3 * D_TILE + offset, lanes=64)
-            for stream in pl.unroll(stream_tile):
-                h = out_base + stream
+            for h in pl.unroll(HC_MULT):
                 c0 = pl.reg.broadcast(pl.reg.load(post, h, lanes=1), lanes=64, dtype=pl.FP32)
                 c1 = pl.reg.broadcast(pl.reg.load(mix, h, lanes=1), lanes=64, dtype=pl.FP32)
                 c2 = pl.reg.broadcast(pl.reg.load(mix, HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
@@ -760,9 +756,9 @@ def _hc_post_block(
                 value = pl.reg.mula(value, r1, c2, mask)
                 value = pl.reg.mula(value, r2, c3, mask)
                 value = pl.reg.mula(value, r3, c4, mask)
-                written = pl.reg.store(output, stream * D_TILE + offset, value)
-    output = pl.tile.reshape(output, [stream_tile, D_TILE])
-    pl.tile.store(output, [row + out_base, d0], output_rows, cache=output_cache)
+                written = pl.reg.store(output, h * D_TILE + offset, value)
+    output = pl.tile.reshape(output, [HC_MULT, D_TILE])
+    pl.tile.store(output, [row, d0], output_rows, cache=output_cache)
     return output_rows
 
 
@@ -775,28 +771,22 @@ def hc_post_with_completion(
     output: pl.Tensor,
     deps: pl.Array[2, pl.TASK_ID],
     dep_count: pl.constexpr,
+    valid_rows: pl.Scalar[pl.INDEX],
     residual_cache: pl.constexpr,
     output_cache: pl.constexpr,
 ):
-    """Mix all four residual streams with optional producer dependencies."""
-    t_dim = pl.tensor.dim(sublayer, 0)
-    total_work = t_dim * (D // D_TILE)
-    full_work = total_work // POST_WORKER_TILE * POST_WORKER_TILE
-    tail_work = (total_work - full_work) * HC_MULT
-    workers = pl.min(total_work * HC_MULT, POST_WORKER_TILE)
+    """Mix only valid rows; keep a completion task even for an empty chunk."""
+    total_work = valid_rows * (D // D_TILE)
+    # Each worker reuses one residual tile for all four streams, including the last wave.
+    workers = pl.max(1, pl.min(total_work, POST_WORKER_TILE))
     with pl.spmd(workers, name_hint="hc_post", deps=[deps[i] for i in range(dep_count)]) as ready:
         worker = pl.tile.get_block_idx()
         if dep_count == 0:
-            for block in pl.pipeline(worker, full_work, POST_WORKER_TILE, stage=2):
-                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, HC_MULT, residual_cache, output_cache)
+            for block in pl.pipeline(worker, total_work, POST_WORKER_TILE, stage=2):
+                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, residual_cache, output_cache)
         else:
-            for block in pl.pipeline(worker, full_work, POST_WORKER_TILE, stage=1):
-                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, HC_MULT, residual_cache, output_cache)
-        for tail in pl.range(worker, tail_work, POST_WORKER_TILE):
-            tail_chunk = full_work + tail // HC_MULT
-            tail_stream = (tail_chunk // (D // D_TILE)) * HC_MULT + tail % HC_MULT
-            tail_block = tail_stream * (D // D_TILE) + tail_chunk % (D // D_TILE)
-            _hc_post_block(sublayer, residual, post_mix, residual_mix, output, tail_block, 1, residual_cache, output_cache)
+            for block in pl.pipeline(worker, total_work, POST_WORKER_TILE, stage=1):
+                _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, residual_cache, output_cache)
     return output, ready
 
 
@@ -812,6 +802,7 @@ def hc_post(
 ):
     output, ready = hc_post_with_completion(
         sublayer, residual, post_mix, residual_mix, output, deps, dep_count,
+        valid_rows=pl.tensor.dim(sublayer, 0),
         residual_cache=pl.CachePolicy.DEFAULT, output_cache=pl.CachePolicy.DEFAULT,
     )
     return output

@@ -2350,11 +2350,6 @@ def mx_o_projection(x: pl.Tensor, xs: pl.Tensor, wv: pl.Tensor, wvs: pl.Tensor, 
             dep = pl.array.create(1, pl.TASK_ID)
             dep[0] = ready
             _task(x, xs, wv, wvs, mid, ms, active, wo, wos, y, False, False, dep, 1)
-    if active_rows < rows:
-        with pl.spmd(pl.min(WORKERS, rows - active_rows), name_hint="mx_o_zero_inactive"):
-            lane = pl.tile.get_block_idx()
-            for row in pl.range(active_rows + lane, rows, pl.tile.get_block_num()):
-                y[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return y
 
 
@@ -2363,19 +2358,19 @@ def mx_o_hc_post(x: pl.Tensor, xs: pl.Tensor, wv: pl.Tensor, wvs: pl.Tensor,
                  wo: pl.Tensor, wos: pl.Tensor, residual: pl.Tensor, post_mix: pl.Tensor,
                  residual_mix: pl.Tensor, output: pl.Tensor, active: pl.Scalar[pl.INT32],
                  prefill: pl.constexpr):
-    rows = pl.tensor.dim(output, 0)
-    projected = pl.create_tensor([rows, D], dtype=pl.BF16)
+    projected = pl.create_tensor([pl.max(1, active), D], dtype=pl.BF16)
     mx_o_projection(x, xs, wv, wvs, wo, wos, projected, active, prefill)
     # Large prefills touch 160 KiB of FP32 residuals and outputs per row.
     # Stream them without evicting the projection and mixing coefficients.
-    if prefill and rows >= HC_POST_STREAM_ROWS:
+    valid_rows = pl.cast(active, pl.INDEX)
+    if prefill and valid_rows >= HC_POST_STREAM_ROWS:
         output, ready = hc_post_with_completion(
-            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0,
+            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0, valid_rows=valid_rows,
             residual_cache=pl.CachePolicy.NOT_ALLOC_KEEP, output_cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
         )
     else:
         output, ready = hc_post_with_completion(
-            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0,
+            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0, valid_rows=valid_rows,
             residual_cache=pl.CachePolicy.DEFAULT, output_cache=pl.CachePolicy.DEFAULT,
         )
     return output, ready
@@ -2475,7 +2470,7 @@ def o_proj_hc_post_validation(
     residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+    output: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
     prefill: pl.constexpr,
 ):
@@ -2574,7 +2569,7 @@ def build_o_proj_hc_post_specs(active_tokens: int, *, pad_to_tile: bool, prefill
                    init_value=lambda: 2 * torch.sigmoid(torch.randn(tokens, HC_MULT, generator=generator))),
         TensorSpec("residual_mix", [tokens, HC_MULT, HC_MULT], torch.float32,
                    init_value=lambda: torch.randn(tokens, HC_MULT, HC_MULT, generator=generator)),
-        TensorSpec("output", [tokens, HC_MULT, D], torch.float32),
+        TensorSpec("output", [tokens, HC_MULT, D], torch.float32, init_value=13.25),
         ScalarSpec("num_tokens", torch.int32, active_tokens),
     ]
 
@@ -2586,14 +2581,14 @@ def golden_o_proj_hc_post_validation(tensors):
     sublayer = torch.zeros_like(tensors["output"][:, 0, :], dtype=torch.bfloat16)
     projected = dict(tensors, output=sublayer)
     golden_o_proj_validation(projected)
-    tensors["output"].copy_(golden_hc_post(
-        sublayer, tensors["residual"], tensors["post_mix"], tensors["residual_mix"],
+    active = int(tensors["num_tokens"])
+    tensors["output"][:active].copy_(golden_hc_post(
+        sublayer[:active], tensors["residual"][:active], tensors["post_mix"][:active], tensors["residual_mix"][:active],
     ))
 
 
 def compare_o_proj_hc_post(actual, expected, *, inputs, compare, **kwargs):
-    """Check the full output, the final partial row group, and inactive residual mixing."""
-    from golden import ratio_allclose
+    """Check active rows, the final partial group, and untouched output padding."""
 
     active = int(inputs["num_tokens"])
     passed, detail = True, "no active rows"
@@ -2604,10 +2599,8 @@ def compare_o_proj_hc_post(actual, expected, *, inputs, compare, **kwargs):
         passed, detail = compare(actual[tail], expected[tail], inputs=inputs, **kwargs)
         if not passed:
             return False, f"final projection rows: {detail}"
-    if active < actual.shape[0]:
-        compare_tail = ratio_allclose(atol=1e-6, rtol=1e-5, max_error_ratio=0.0)
-        tail_ok, tail_detail = compare_tail(actual[active:], expected[active:], inputs=inputs, **kwargs)
-        return passed and tail_ok, f"{detail}; inactive rows: {tail_detail}"
+    if not torch.equal(actual[active:], expected[active:]):
+        return False, "HC post wrote beyond the valid output rows"
     return passed, detail
 
 
