@@ -39,6 +39,7 @@ O_PAD_ROWS = pl.dynamic("O_PAD_ROWS")
 O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
 WORKERS = 32
 PAD_ROWS = 256
+HC_POST_STREAM_ROWS = 2048
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2365,7 +2366,19 @@ def mx_o_hc_post(x: pl.Tensor, xs: pl.Tensor, wv: pl.Tensor, wvs: pl.Tensor,
     rows = pl.tensor.dim(output, 0)
     projected = pl.create_tensor([rows, D], dtype=pl.BF16)
     mx_o_projection(x, xs, wv, wvs, wo, wos, projected, active, prefill)
-    return hc_post_with_completion(projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0)
+    # Large prefills touch 160 KiB of FP32 residuals and outputs per row.
+    # Stream them without evicting the projection and mixing coefficients.
+    if prefill and rows >= HC_POST_STREAM_ROWS:
+        output, ready = hc_post_with_completion(
+            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0,
+            residual_cache=pl.CachePolicy.NOT_ALLOC_KEEP, output_cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
+        )
+    else:
+        output, ready = hc_post_with_completion(
+            projected, residual, post_mix, residual_mix, output, deps=None, dep_count=0,
+            residual_cache=pl.CachePolicy.DEFAULT, output_cache=pl.CachePolicy.DEFAULT,
+        )
+    return output, ready
 
 
 def grouped_mxfp8_linear(
