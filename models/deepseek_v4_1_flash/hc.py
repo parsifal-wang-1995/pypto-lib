@@ -778,14 +778,19 @@ def hc_post_with_completion(
     """Mix only valid rows; keep a completion task even for an empty chunk."""
     total_work = valid_rows * (D // D_TILE)
     # Each worker reuses one residual tile for all four streams, including the last wave.
-    workers = pl.max(1, pl.min(total_work, POST_WORKER_TILE))
+    workers = pl.max(1, pl.min(total_work, pl.min(POST_WORKER_TILE, pl.system.available_aiv_count())))
     with pl.spmd(workers, name_hint="hc_post", deps=[deps[i] for i in range(dep_count)]) as ready:
         worker = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        # Pipeline steps must be constant; map local iterations to the actual launch width.
+        iterations = (total_work + stride - 1 - worker) // stride
         if dep_count == 0:
-            for block in pl.pipeline(worker, total_work, POST_WORKER_TILE, stage=2):
+            for local in pl.pipeline(iterations, stage=2):
+                block = worker + local * stride
                 _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, residual_cache, output_cache)
         else:
-            for block in pl.pipeline(worker, total_work, POST_WORKER_TILE, stage=1):
+            for local in pl.pipeline(iterations, stage=1):
+                block = worker + local * stride
                 _hc_post_block(sublayer, residual, post_mix, residual_mix, output, block, residual_cache, output_cache)
     return output, ready
 
